@@ -161,18 +161,27 @@ async function _ghFetch(path, opts = {}) {
   return res;
 }
 
+function dbReadError(cause) {
+  console.error("DB 읽기 실패:", cause);
+  return Object.assign(new Error("저장된 자료를 불러오지 못했습니다. 자료 보호를 위해 처리를 멈췄습니다. 잠시 후 다시 시도해 주세요."), { status: 503 });
+}
+
 async function _ghLoadDb() {
   const now = Date.now();
   if (_gh.cache && now - _gh.cacheAt < GH_CACHE_MS) {
     return JSON.parse(JSON.stringify(_gh.cache));
   }
-  const res = await _ghFetch("/contents/db.json?ref=db");
-  if (!res.ok) return null;
-  const meta = await res.json();
-  const content = Buffer.from(meta.content, "base64").toString("utf-8");
-  _gh.cache = JSON.parse(content);
-  _gh.cacheSha = meta.sha;
-  _gh.cacheAt = now;
+  try {
+    const res = await _ghFetch("/contents/db.json?ref=db");
+    if (!res.ok) throw new Error(`GitHub ${res.status}`);
+    const meta = await res.json();
+    const content = Buffer.from(meta.content, "base64").toString("utf-8");
+    _gh.cache = JSON.parse(content);
+    _gh.cacheSha = meta.sha;
+    _gh.cacheAt = now;
+  } catch (e) {
+    throw dbReadError(e);
+  }
   return JSON.parse(JSON.stringify(_gh.cache));
 }
 
@@ -218,15 +227,13 @@ async function _ghSaveDb(db) {
 const _emptyDb = () => ({ members: [], reports: [], events: [], recurring: [], tasks: [], feedbacks: [], categories: {} });
 
 async function loadDb() {
-  if (_ghEnabled()) {
-    const data = await _ghLoadDb();
-    return data || _emptyDb();
-  }
+  if (_ghEnabled()) return _ghLoadDb();
   try {
     const raw = await readFile(DB_FILE, "utf-8");
     return JSON.parse(raw);
-  } catch {
-    return _emptyDb();
+  } catch (e) {
+    if (e.code === "ENOENT") return _emptyDb();
+    throw dbReadError(e);
   }
 }
 
@@ -236,7 +243,11 @@ const _dbWriteQueue = [];
 
 async function saveDb(db) {
   if (_ghEnabled()) {
-    return _ghSaveDb(db);
+    return _ghSaveDb(db).catch((e) => {
+      _gh.cache = null;
+      _gh.cacheSha = null;
+      throw e;
+    });
   }
   return new Promise((resolve, reject) => {
     _dbWriteQueue.push({ db: JSON.parse(JSON.stringify(db)), resolve, reject });
@@ -1083,6 +1094,12 @@ async function serveStatic(pathname, res) {
   }
 }
 
+let _ready = null;
+function ensureReady() {
+  _ready ??= ensureDefaultData().catch((e) => { _ready = null; throw e; });
+  return _ready;
+}
+
 // ── Main router ───────────────────────────────────────────────────────────────
 
 async function handler(req, res) {
@@ -1117,56 +1134,58 @@ async function handler(req, res) {
       });
     }
 
-    if (path === "/api/login" && method === "POST") return handleLogin(req, res);
-    if (path === "/api/change-pin" && method === "POST") return handleChangePin(req, res);
-    if (path === "/api/verify-pin" && method === "POST") return handleVerifyPin(req, res);
-    if (path === "/api/me" && method === "GET") return handleGetMe(req, res);
+    if (path.startsWith("/api")) await ensureReady();
 
-    if (path === "/api/feedbacks" && method === "GET") return handleGetFeedbacks(req, res, url);
-    if (path === "/api/feedbacks" && method === "POST") return handleCreateFeedback(req, res);
+    if (path === "/api/login" && method === "POST") return await handleLogin(req, res);
+    if (path === "/api/change-pin" && method === "POST") return await handleChangePin(req, res);
+    if (path === "/api/verify-pin" && method === "POST") return await handleVerifyPin(req, res);
+    if (path === "/api/me" && method === "GET") return await handleGetMe(req, res);
+
+    if (path === "/api/feedbacks" && method === "GET") return await handleGetFeedbacks(req, res, url);
+    if (path === "/api/feedbacks" && method === "POST") return await handleCreateFeedback(req, res);
     const feedbackMatch = path.match(/^\/api\/feedbacks\/([^/]+)$/);
-    if (feedbackMatch && method === "DELETE") return handleDeleteFeedback(req, res, feedbackMatch[1]);
+    if (feedbackMatch && method === "DELETE") return await handleDeleteFeedback(req, res, feedbackMatch[1]);
 
-    if (path === "/api/members" && method === "GET") return handleGetMembers(req, res);
-    if (path === "/api/members" && method === "POST") return handleCreateMember(req, res);
+    if (path === "/api/members" && method === "GET") return await handleGetMembers(req, res);
+    if (path === "/api/members" && method === "POST") return await handleCreateMember(req, res);
 
     const memberMatch = path.match(/^\/api\/members\/([^/]+)$/);
     if (memberMatch) {
-      if (method === "PUT") return handleUpdateMember(req, res, memberMatch[1]);
-      if (method === "DELETE") return handleDeleteMember(req, res, memberMatch[1]);
+      if (method === "PUT") return await handleUpdateMember(req, res, memberMatch[1]);
+      if (method === "DELETE") return await handleDeleteMember(req, res, memberMatch[1]);
     }
 
-    if (path === "/api/reports" && method === "GET") return handleGetReports(req, res, url);
-    if (path === "/api/reports" && method === "POST") return handleSaveReport(req, res);
+    if (path === "/api/reports" && method === "GET") return await handleGetReports(req, res, url);
+    if (path === "/api/reports" && method === "POST") return await handleSaveReport(req, res);
 
     const reportMatch = path.match(/^\/api\/reports\/([^/]+)$/);
-    if (reportMatch && method === "DELETE") return handleDeleteReport(req, res, reportMatch[1]);
+    if (reportMatch && method === "DELETE") return await handleDeleteReport(req, res, reportMatch[1]);
 
-    if (path === "/api/events" && method === "GET") return handleGetEvents(req, res, url);
-    if (path === "/api/events" && method === "POST") return handleCreateEvent(req, res);
+    if (path === "/api/events" && method === "GET") return await handleGetEvents(req, res, url);
+    if (path === "/api/events" && method === "POST") return await handleCreateEvent(req, res);
 
     const eventMatch = path.match(/^\/api\/events\/([^/]+)$/);
     if (eventMatch) {
-      if (method === "PUT") return handleUpdateEvent(req, res, eventMatch[1]);
-      if (method === "DELETE") return handleDeleteEvent(req, res, eventMatch[1]);
+      if (method === "PUT") return await handleUpdateEvent(req, res, eventMatch[1]);
+      if (method === "DELETE") return await handleDeleteEvent(req, res, eventMatch[1]);
     }
 
-    if (path === "/api/tasks" && method === "GET") return handleGetTasks(req, res);
-    if (path === "/api/tasks" && method === "POST") return handleCreateTask(req, res);
+    if (path === "/api/tasks" && method === "GET") return await handleGetTasks(req, res);
+    if (path === "/api/tasks" && method === "POST") return await handleCreateTask(req, res);
     const taskMatch = path.match(/^\/api\/tasks\/([^/]+)$/);
     if (taskMatch) {
-      if (method === "PUT") return handleUpdateTask(req, res, taskMatch[1]);
-      if (method === "DELETE") return handleDeleteTask(req, res, taskMatch[1]);
+      if (method === "PUT") return await handleUpdateTask(req, res, taskMatch[1]);
+      if (method === "DELETE") return await handleDeleteTask(req, res, taskMatch[1]);
     }
 
-    if (path === "/api/compilation" && method === "GET") return handleGetCompilation(req, res, url);
-    if (path === "/api/compilation" && method === "PUT") return handleSaveCompilation(req, res);
+    if (path === "/api/compilation" && method === "GET") return await handleGetCompilation(req, res, url);
+    if (path === "/api/compilation" && method === "PUT") return await handleSaveCompilation(req, res);
 
-    if (path === "/api/categories" && method === "GET") return handleGetCategories(req, res);
-    if (path === "/api/categories" && method === "PUT") return handleUpdateCategories(req, res);
+    if (path === "/api/categories" && method === "GET") return await handleGetCategories(req, res);
+    if (path === "/api/categories" && method === "PUT") return await handleUpdateCategories(req, res);
 
-    if (path === "/api/cat-priority" && method === "GET") return handleGetCatPriority(req, res);
-    if (path === "/api/cat-priority" && method === "PUT") return handleSaveCatPriority(req, res);
+    if (path === "/api/cat-priority" && method === "GET") return await handleGetCatPriority(req, res);
+    if (path === "/api/cat-priority" && method === "PUT") return await handleSaveCatPriority(req, res);
 
     // 기존 보고서 month 필드를 year+week 기준으로 일괄 수정 (admin 전용)
     if (path === "/api/fix-report-months" && method === "POST") {
@@ -1184,25 +1203,23 @@ async function handler(req, res) {
       return json(res, { ok: true, fixed });
     }
 
-    if (path === "/api/recurring" && method === "GET") return handleGetRecurring(req, res, url);
-    if (path === "/api/recurring" && method === "POST") return handleCreateRecurring(req, res);
+    if (path === "/api/recurring" && method === "GET") return await handleGetRecurring(req, res, url);
+    if (path === "/api/recurring" && method === "POST") return await handleCreateRecurring(req, res);
 
     const recurringMatch = path.match(/^\/api\/recurring\/([^/]+)$/);
     if (recurringMatch) {
-      if (method === "PUT") return handleUpdateRecurring(req, res, recurringMatch[1]);
-      if (method === "DELETE") return handleDeleteRecurring(req, res, recurringMatch[1]);
+      if (method === "PUT") return await handleUpdateRecurring(req, res, recurringMatch[1]);
+      if (method === "DELETE") return await handleDeleteRecurring(req, res, recurringMatch[1]);
     }
 
-    if (!path.startsWith("/api")) return serveStatic(path, res);
+    if (!path.startsWith("/api")) return await serveStatic(path, res);
 
     err(res, "Not found", 404);
   } catch (e) {
     console.error(e);
-    err(res, e.message || "서버 오류", 500);
+    if (!res.headersSent) err(res, e.message || "서버 오류", e.status || 500);
   }
 }
-
-await ensureDefaultData();
 
 if (!process.env.VERCEL) {
   const server = createServer(handler);
