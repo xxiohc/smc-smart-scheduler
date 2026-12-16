@@ -135,7 +135,6 @@ function weekToMonth(year, week) {
 const _gh = {
   token: null, repo: null,
   cache: null, cacheSha: null, cacheAt: 0,
-  writing: false, writeQueue: [],
 };
 const GH_CACHE_MS = 8000; // 8초 캐시 (동일 인스턴스 중복 읽기 방지)
 
@@ -166,10 +165,18 @@ function dbReadError(cause) {
   return Object.assign(new Error("저장된 자료를 불러오지 못했습니다. 자료 보호를 위해 처리를 멈췄습니다. 잠시 후 다시 시도해 주세요."), { status: 503 });
 }
 
+const _loadedSha = new WeakMap();
+
+function _cachedDb() {
+  const db = JSON.parse(JSON.stringify(_gh.cache));
+  _loadedSha.set(db, _gh.cacheSha);
+  return db;
+}
+
 async function _ghLoadDb() {
   const now = Date.now();
   if (_gh.cache && now - _gh.cacheAt < GH_CACHE_MS) {
-    return JSON.parse(JSON.stringify(_gh.cache));
+    return _cachedDb();
   }
   try {
     const res = await _ghFetch("/contents/db.json?ref=db");
@@ -182,45 +189,46 @@ async function _ghLoadDb() {
   } catch (e) {
     throw dbReadError(e);
   }
-  return JSON.parse(JSON.stringify(_gh.cache));
+  return _cachedDb();
 }
 
 async function _ghSaveDb(db) {
-  const snapshot = JSON.parse(JSON.stringify(db));
-  // 캐시 즉시 갱신
-  _gh.cache = snapshot;
-  _gh.cacheAt = Date.now();
-
-  const _doWrite = async () => {
-    // SHA 모르면 먼저 조회
-    if (!_gh.cacheSha) {
-      const r = await _ghFetch("/contents/db.json?ref=db");
-      if (r.ok) { const m = await r.json(); _gh.cacheSha = m.sha; }
-    }
-    return _ghFetch("/contents/db.json", {
-      method: "PUT",
-      body: JSON.stringify({
-        message: "db update [skip ci]",
-        content: Buffer.from(JSON.stringify(snapshot)).toString("base64"),
-        branch: "db",
-        sha: _gh.cacheSha || undefined,
-      }),
-    });
-  };
-
-  let res = await _doWrite();
-  if (res.status === 409) {
-    // SHA 충돌 → SHA 초기화 후 1회 재시도
-    _gh.cacheSha = null;
-    res = await _doWrite();
-  }
-  if (res.ok) {
-    const m = await res.json();
-    _gh.cacheSha = m.content?.sha || _gh.cacheSha;
-  } else {
-    // 저장 실패 시 에러를 상위로 전파 (조용히 무시하지 않음)
+  const res = await _ghFetch("/contents/db.json", {
+    method: "PUT",
+    body: JSON.stringify({
+      message: "db update [skip ci]",
+      content: Buffer.from(JSON.stringify(db)).toString("base64"),
+      branch: "db",
+      sha: _loadedSha.get(db),
+    }),
+  });
+  if (res.status === 409) throw Object.assign(new Error("저장 충돌"), { saveConflict: true });
+  if (!res.ok) {
     const body = await res.text().catch(() => "");
     throw new Error(`GitHub DB 저장 실패 (${res.status}): ${body.slice(0, 120)}`);
+  }
+  const saved = await res.json();
+  _gh.cache = JSON.parse(JSON.stringify(db));
+  _gh.cacheSha = saved.content.sha;
+  _gh.cacheAt = Date.now();
+  _loadedSha.set(db, saved.content.sha);
+}
+
+// ── 동시 저장 처리 ────────────────────────────────────────────────────────────
+// 읽은 뒤 다른 사람이 먼저 저장했으면 GitHub이 409를 준다 → 최신 자료를 다시 읽어 요청을 처음부터 다시 적용한다
+const MAX_SAVE_ATTEMPTS = 8;
+
+async function retryOnConflict(run) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await run();
+    } catch (e) {
+      if (!e.saveConflict) throw e;
+      if (attempt === MAX_SAVE_ATTEMPTS) {
+        throw Object.assign(new Error("여러 사람이 동시에 저장하고 있어 저장하지 못했습니다. 잠시 후 다시 저장해 주세요."), { status: 503 });
+      }
+      await new Promise((r) => setTimeout(r, Math.random() * 200 * attempt));
+    }
   }
 }
 
@@ -300,7 +308,11 @@ const SEED_MEMBERS = [
   { id:"09990c42d5fcf1e6", name:"김경두",  part:"의공파트",    role:"member",  pin_hash:"12ca2bf6224a0ce696cf06af5d29e30bd1e13d6c17f45a55eb152da59061cc6c", birthday:null, joined:"2026-05-28" },
 ];
 
-async function ensureDefaultData() {
+function ensureDefaultData() {
+  return retryOnConflict(initDefaultData);
+}
+
+async function initDefaultData() {
   const db = await loadDb();
   let dirty = false;
   if (!db.members)  { db.members  = []; dirty = true; }
@@ -353,8 +365,8 @@ function getMemberFromRequest(req) {
 
 // ── Request body parser ───────────────────────────────────────────────────────
 
-async function parseBody(req) {
-  return new Promise((resolve, reject) => {
+function parseBody(req) {
+  return (req.parsedBody ??= new Promise((resolve, reject) => {
     let body = "";
     req.on("data", (c) => (body += c));
     req.on("end", () => {
@@ -365,7 +377,7 @@ async function parseBody(req) {
       }
     });
     req.on("error", reject);
-  });
+  }));
 }
 
 // ── Response helpers ──────────────────────────────────────────────────────────
@@ -1002,35 +1014,63 @@ async function handleDeleteEvent(req, res, id) {
   json(res, { ok: true });
 }
 
+// ── 통째로 보내는 자료 합치기 ─────────────────────────────────────────────────
+// base: 화면이 처음 읽은 내용, mine: 화면이 보낸 내용, current: 지금 저장된 내용
+// 내가 바꾼 부분만 current 위에 반영한다. 같은 칸을 둘 다 바꿨으면 나중에 저장한 값(mine)을 쓴다.
+const _same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const _isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+const _itemKey = (v) => (_isObject(v) ? v.id : v);
+const _isKeyedList = (v) => Array.isArray(v) && !v.some((x) => _itemKey(x) === undefined) && new Set(v.map(_itemKey)).size === v.length;
+
+function mergeChanges(base, mine, current) {
+  if (_same(mine, base)) return current;
+  if (_same(current, base)) return mine;
+  if ([base, mine, current].every(_isObject)) {
+    const merged = {};
+    for (const key of new Set([...Object.keys(mine), ...Object.keys(current)])) {
+      const value = mergeChanges(base[key], mine[key], current[key]);
+      if (value !== undefined) merged[key] = value;
+    }
+    return merged;
+  }
+  if ([base, mine, current].every(_isKeyedList)) {
+    const [baseMap, mineMap, currentMap] = [base, mine, current].map((list) => new Map(list.map((v) => [_itemKey(v), v])));
+    const merged = [];
+    for (const [key, value] of mineMap) {
+      const result = mergeChanges(baseMap.get(key), value, currentMap.get(key));
+      if (result !== undefined) merged.push(result);
+    }
+    for (const [key, value] of currentMap) {
+      if (!mineMap.has(key) && !baseMap.has(key)) merged.push(value);
+    }
+    return merged;
+  }
+  return mine;
+}
+
+function normalizeCompilation(stored) {
+  // 구버전 호환: 배열로 저장된 경우 { items, order, partStatus } 형식으로 변환
+  if (Array.isArray(stored)) return { items: stored, order: {}, partStatus: {} };
+  return { items: stored?.items || [], order: stored?.order || {}, partStatus: stored?.partStatus || {} };
+}
+
 async function handleGetCompilation(req, res, url) {
   const db = await loadDb();
   const week = url.searchParams.get("week") || "";
-  if (!db.compilation) db.compilation = {};
-  const stored = db.compilation[week];
-  // 구버전 호환: 배열로 저장된 경우 { items, order, partStatus } 형식으로 변환
-  if (Array.isArray(stored)) {
-    json(res, { week, items: stored, order: {}, partStatus: {} });
-  } else {
-    json(res, { week, items: stored?.items || [], order: stored?.order || {}, partStatus: stored?.partStatus || {} });
-  }
+  json(res, { week, ...normalizeCompilation(db.compilation?.[week]) });
 }
 
 async function handleSaveCompilation(req, res) {
   const memberId = getMemberFromRequest(req);
   if (!memberId) return err(res, "인증이 필요합니다.", 401);
   const body = await parseBody(req);
-  const { week, items, order, partStatus } = body;
+  const { week, items, order, partStatus, base } = body;
   if (!week) return err(res, "week 필드는 필수입니다.");
   const db = await loadDb();
   if (!db.compilation) db.compilation = {};
-  const prev = db.compilation[week];
-  const prevOrder = Array.isArray(prev) ? {} : (prev?.order || {});
-  const prevPartStatus = Array.isArray(prev) ? {} : (prev?.partStatus || {});
-  db.compilation[week] = {
-    items: items || [],
-    order: order !== undefined ? order : prevOrder,
-    partStatus: partStatus !== undefined ? partStatus : prevPartStatus,
-  };
+  const current = normalizeCompilation(db.compilation[week]);
+  const mine = { items: items || [], order: order ?? current.order, partStatus: partStatus ?? current.partStatus };
+  db.compilation[week] = base ? mergeChanges(normalizeCompilation(base), mine, current) : mine;
   await saveDb(db);
   json(res, { ok: true });
 }
@@ -1051,8 +1091,8 @@ async function handleSaveCatPriority(req, res) {
   const db = await loadDb();
   const caller = db.members.find((m) => m.id === memberId);
   if (caller?.role !== "admin") return err(res, "관리자 권한이 필요합니다.", 403);
-  const body = await parseBody(req);
-  db.catPriority = body; // { "파트명": ["cat1", "cat1", ...], ... }
+  const { __base, ...priority } = await parseBody(req);
+  db.catPriority = __base ? mergeChanges(__base, priority, db.catPriority || {}) : priority; // { "파트명": ["cat1", "cat1", ...], ... }
   await saveDb(db);
   json(res, { ok: true });
 }
@@ -1063,8 +1103,8 @@ async function handleUpdateCategories(req, res) {
   const db = await loadDb();
   const caller = db.members.find((m) => m.id === memberId);
   if (caller?.role !== "admin") return err(res, "관리자 권한이 필요합니다.", 403);
-  const body = await parseBody(req);
-  db.categories = body;
+  const { __base, ...categories } = await parseBody(req);
+  db.categories = __base ? mergeChanges(__base, categories, db.categories || {}) : categories;
   await saveDb(db);
   json(res, { ok: true, categories: db.categories });
 }
@@ -1102,6 +1142,105 @@ function ensureReady() {
 
 // ── Main router ───────────────────────────────────────────────────────────────
 
+async function route(req, res) {
+  const url = new URL(req.url, `http://${req.headers.host}`);
+  const path = url.pathname;
+  const method = req.method;
+
+  // 서버 상태 조회 (인증 불필요)
+  if (path === "/api/status" && method === "GET") {
+    const busy = activeApiConnections > MAX_API_CONNECTIONS;
+    return json(res, {
+      active: activeApiConnections,
+      capacity: MAX_API_CONNECTIONS,
+      busy,
+      message: busy ? "현재 접속자가 많습니다. 잠시 후 자동으로 연결됩니다." : "정상",
+    });
+  }
+
+  if (path.startsWith("/api")) await ensureReady();
+
+  if (path === "/api/login" && method === "POST") return await handleLogin(req, res);
+  if (path === "/api/change-pin" && method === "POST") return await handleChangePin(req, res);
+  if (path === "/api/verify-pin" && method === "POST") return await handleVerifyPin(req, res);
+  if (path === "/api/me" && method === "GET") return await handleGetMe(req, res);
+
+  if (path === "/api/feedbacks" && method === "GET") return await handleGetFeedbacks(req, res, url);
+  if (path === "/api/feedbacks" && method === "POST") return await handleCreateFeedback(req, res);
+  const feedbackMatch = path.match(/^\/api\/feedbacks\/([^/]+)$/);
+  if (feedbackMatch && method === "DELETE") return await handleDeleteFeedback(req, res, feedbackMatch[1]);
+
+  if (path === "/api/members" && method === "GET") return await handleGetMembers(req, res);
+  if (path === "/api/members" && method === "POST") return await handleCreateMember(req, res);
+
+  const memberMatch = path.match(/^\/api\/members\/([^/]+)$/);
+  if (memberMatch) {
+    if (method === "PUT") return await handleUpdateMember(req, res, memberMatch[1]);
+    if (method === "DELETE") return await handleDeleteMember(req, res, memberMatch[1]);
+  }
+
+  if (path === "/api/reports" && method === "GET") return await handleGetReports(req, res, url);
+  if (path === "/api/reports" && method === "POST") return await handleSaveReport(req, res);
+
+  const reportMatch = path.match(/^\/api\/reports\/([^/]+)$/);
+  if (reportMatch && method === "DELETE") return await handleDeleteReport(req, res, reportMatch[1]);
+
+  if (path === "/api/events" && method === "GET") return await handleGetEvents(req, res, url);
+  if (path === "/api/events" && method === "POST") return await handleCreateEvent(req, res);
+
+  const eventMatch = path.match(/^\/api\/events\/([^/]+)$/);
+  if (eventMatch) {
+    if (method === "PUT") return await handleUpdateEvent(req, res, eventMatch[1]);
+    if (method === "DELETE") return await handleDeleteEvent(req, res, eventMatch[1]);
+  }
+
+  if (path === "/api/tasks" && method === "GET") return await handleGetTasks(req, res);
+  if (path === "/api/tasks" && method === "POST") return await handleCreateTask(req, res);
+  const taskMatch = path.match(/^\/api\/tasks\/([^/]+)$/);
+  if (taskMatch) {
+    if (method === "PUT") return await handleUpdateTask(req, res, taskMatch[1]);
+    if (method === "DELETE") return await handleDeleteTask(req, res, taskMatch[1]);
+  }
+
+  if (path === "/api/compilation" && method === "GET") return await handleGetCompilation(req, res, url);
+  if (path === "/api/compilation" && method === "PUT") return await handleSaveCompilation(req, res);
+
+  if (path === "/api/categories" && method === "GET") return await handleGetCategories(req, res);
+  if (path === "/api/categories" && method === "PUT") return await handleUpdateCategories(req, res);
+
+  if (path === "/api/cat-priority" && method === "GET") return await handleGetCatPriority(req, res);
+  if (path === "/api/cat-priority" && method === "PUT") return await handleSaveCatPriority(req, res);
+
+  // 기존 보고서 month 필드를 year+week 기준으로 일괄 수정 (admin 전용)
+  if (path === "/api/fix-report-months" && method === "POST") {
+    const callerId = getMemberFromRequest(req);
+    if (!callerId) return err(res, "인증이 필요합니다.", 401);
+    const db = await loadDb();
+    const caller = db.members.find((m) => m.id === callerId);
+    if (caller?.role !== "admin") return err(res, "관리자만 사용 가능합니다.", 403);
+    let fixed = 0;
+    db.reports.forEach((r) => {
+      const correct = weekToMonth(r.year, r.week);
+      if (r.month !== correct) { r.month = correct; fixed++; }
+    });
+    await saveDb(db);
+    return json(res, { ok: true, fixed });
+  }
+
+  if (path === "/api/recurring" && method === "GET") return await handleGetRecurring(req, res, url);
+  if (path === "/api/recurring" && method === "POST") return await handleCreateRecurring(req, res);
+
+  const recurringMatch = path.match(/^\/api\/recurring\/([^/]+)$/);
+  if (recurringMatch) {
+    if (method === "PUT") return await handleUpdateRecurring(req, res, recurringMatch[1]);
+    if (method === "DELETE") return await handleDeleteRecurring(req, res, recurringMatch[1]);
+  }
+
+  if (!path.startsWith("/api")) return await serveStatic(path, res);
+
+  err(res, "Not found", 404);
+}
+
 async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
@@ -1119,102 +1258,7 @@ async function handler(req, res) {
   }
 
   try {
-    const url = new URL(req.url, `http://${req.headers.host}`);
-    const path = url.pathname;
-    const method = req.method;
-
-    // 서버 상태 조회 (인증 불필요)
-    if (path === "/api/status" && method === "GET") {
-      const busy = activeApiConnections > MAX_API_CONNECTIONS;
-      return json(res, {
-        active: activeApiConnections,
-        capacity: MAX_API_CONNECTIONS,
-        busy,
-        message: busy ? "현재 접속자가 많습니다. 잠시 후 자동으로 연결됩니다." : "정상",
-      });
-    }
-
-    if (path.startsWith("/api")) await ensureReady();
-
-    if (path === "/api/login" && method === "POST") return await handleLogin(req, res);
-    if (path === "/api/change-pin" && method === "POST") return await handleChangePin(req, res);
-    if (path === "/api/verify-pin" && method === "POST") return await handleVerifyPin(req, res);
-    if (path === "/api/me" && method === "GET") return await handleGetMe(req, res);
-
-    if (path === "/api/feedbacks" && method === "GET") return await handleGetFeedbacks(req, res, url);
-    if (path === "/api/feedbacks" && method === "POST") return await handleCreateFeedback(req, res);
-    const feedbackMatch = path.match(/^\/api\/feedbacks\/([^/]+)$/);
-    if (feedbackMatch && method === "DELETE") return await handleDeleteFeedback(req, res, feedbackMatch[1]);
-
-    if (path === "/api/members" && method === "GET") return await handleGetMembers(req, res);
-    if (path === "/api/members" && method === "POST") return await handleCreateMember(req, res);
-
-    const memberMatch = path.match(/^\/api\/members\/([^/]+)$/);
-    if (memberMatch) {
-      if (method === "PUT") return await handleUpdateMember(req, res, memberMatch[1]);
-      if (method === "DELETE") return await handleDeleteMember(req, res, memberMatch[1]);
-    }
-
-    if (path === "/api/reports" && method === "GET") return await handleGetReports(req, res, url);
-    if (path === "/api/reports" && method === "POST") return await handleSaveReport(req, res);
-
-    const reportMatch = path.match(/^\/api\/reports\/([^/]+)$/);
-    if (reportMatch && method === "DELETE") return await handleDeleteReport(req, res, reportMatch[1]);
-
-    if (path === "/api/events" && method === "GET") return await handleGetEvents(req, res, url);
-    if (path === "/api/events" && method === "POST") return await handleCreateEvent(req, res);
-
-    const eventMatch = path.match(/^\/api\/events\/([^/]+)$/);
-    if (eventMatch) {
-      if (method === "PUT") return await handleUpdateEvent(req, res, eventMatch[1]);
-      if (method === "DELETE") return await handleDeleteEvent(req, res, eventMatch[1]);
-    }
-
-    if (path === "/api/tasks" && method === "GET") return await handleGetTasks(req, res);
-    if (path === "/api/tasks" && method === "POST") return await handleCreateTask(req, res);
-    const taskMatch = path.match(/^\/api\/tasks\/([^/]+)$/);
-    if (taskMatch) {
-      if (method === "PUT") return await handleUpdateTask(req, res, taskMatch[1]);
-      if (method === "DELETE") return await handleDeleteTask(req, res, taskMatch[1]);
-    }
-
-    if (path === "/api/compilation" && method === "GET") return await handleGetCompilation(req, res, url);
-    if (path === "/api/compilation" && method === "PUT") return await handleSaveCompilation(req, res);
-
-    if (path === "/api/categories" && method === "GET") return await handleGetCategories(req, res);
-    if (path === "/api/categories" && method === "PUT") return await handleUpdateCategories(req, res);
-
-    if (path === "/api/cat-priority" && method === "GET") return await handleGetCatPriority(req, res);
-    if (path === "/api/cat-priority" && method === "PUT") return await handleSaveCatPriority(req, res);
-
-    // 기존 보고서 month 필드를 year+week 기준으로 일괄 수정 (admin 전용)
-    if (path === "/api/fix-report-months" && method === "POST") {
-      const callerId = getMemberFromRequest(req);
-      if (!callerId) return err(res, "인증이 필요합니다.", 401);
-      const db = await loadDb();
-      const caller = db.members.find((m) => m.id === callerId);
-      if (caller?.role !== "admin") return err(res, "관리자만 사용 가능합니다.", 403);
-      let fixed = 0;
-      db.reports.forEach((r) => {
-        const correct = weekToMonth(r.year, r.week);
-        if (r.month !== correct) { r.month = correct; fixed++; }
-      });
-      await saveDb(db);
-      return json(res, { ok: true, fixed });
-    }
-
-    if (path === "/api/recurring" && method === "GET") return await handleGetRecurring(req, res, url);
-    if (path === "/api/recurring" && method === "POST") return await handleCreateRecurring(req, res);
-
-    const recurringMatch = path.match(/^\/api\/recurring\/([^/]+)$/);
-    if (recurringMatch) {
-      if (method === "PUT") return await handleUpdateRecurring(req, res, recurringMatch[1]);
-      if (method === "DELETE") return await handleDeleteRecurring(req, res, recurringMatch[1]);
-    }
-
-    if (!path.startsWith("/api")) return await serveStatic(path, res);
-
-    err(res, "Not found", 404);
+    await retryOnConflict(() => route(req, res));
   } catch (e) {
     console.error(e);
     if (!res.headersSent) err(res, e.message || "서버 오류", e.status || 500);
