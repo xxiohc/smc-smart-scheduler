@@ -114,6 +114,14 @@ function genLocalId() {
   return Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 }
 
+const clone = (v) => JSON.parse(JSON.stringify(v));
+
+// 같은 보고서를 두 사람이 동시에 취합해도 항목이 두 번 들어가지 않도록 보고서 기준 id를 쓴다
+function reportItemId(report, cat1, cat2, usedItems) {
+  const id = `r_${report.id}_${cat1}_${cat2}`;
+  return usedItems.some((i) => i.id === id) ? genLocalId() : id;
+}
+
 /* ── 토스트 팝업 ──────────────────────────────────────────── */
 let _toastTimer = null;
 function showToast(message, type = "success") {
@@ -3241,7 +3249,7 @@ function renderCategoryAdmin() {
     const st = document.getElementById("catSaveStatus");
     if (st) { st.textContent = "저장 중..."; st.className = "cat-save-status saving"; }
     try {
-      await api("PUT", "/api/categories", PART_CATEGORIES);
+      await saveCategories();
       if (st) { st.textContent = "✓ 저장됨"; st.className = "cat-save-status saved"; }
       setTimeout(() => { if (st) { st.textContent = ""; } }, 2500);
     } catch (e) {
@@ -3258,7 +3266,7 @@ function renderCategoryAdmin() {
   // 우선순위(카테고리① 순서) 저장
   async function savePriority(part, orderedKeys) {
     CAT_PRIORITY[part] = orderedKeys;
-    try { await api("PUT", "/api/cat-priority", CAT_PRIORITY); } catch (e) { /* ignore */ }
+    try { await saveCatPriority(); } catch (e) { /* ignore */ }
   }
 
   // 상태바
@@ -3849,16 +3857,37 @@ const DEFAULT_PART_CATEGORIES = {
 let PART_CATEGORIES = JSON.parse(JSON.stringify(DEFAULT_PART_CATEGORIES));
 // 카테고리(1) 우선순위: { "파트명": ["cat1", "cat1", ...], ... }
 let CAT_PRIORITY = {};
+// 서버에서 마지막으로 읽거나 저장한 내용 — 저장할 때 함께 보내면 서버가 내가 바꾼 부분만 합친다
+// 아직 못 읽었으면 null — 이때 저장하면 앱 기본값이 저장된 자료를 덮으므로 막는다
+let savedCategories = null;
+let savedPriority = null;
+const NOT_LOADED = "저장된 카테고리를 불러오지 못해 저장하지 않았습니다. 새로고침 후 다시 시도해 주세요.";
+
+async function saveCategories() {
+  if (!savedCategories) throw new Error(NOT_LOADED);
+  const next = clone(PART_CATEGORIES);
+  await api("PUT", "/api/categories", { ...next, __base: savedCategories });
+  savedCategories = next;
+}
+
+async function saveCatPriority() {
+  if (!savedPriority) throw new Error(NOT_LOADED);
+  const next = clone(CAT_PRIORITY);
+  await api("PUT", "/api/cat-priority", { ...next, __base: savedPriority });
+  savedPriority = next;
+}
 
 async function fetchCategories() {
   try {
     const data = await api("GET", "/api/categories");
+    savedCategories = clone(data || {});
     if (data && Object.keys(data).length > 0) {
       PART_CATEGORIES = data;
     }
   } catch (e) { /* 서버 카테고리 없으면 기본값 유지 */ }
   try {
     CAT_PRIORITY = await api("GET", "/api/cat-priority") || {};
+    savedPriority = clone(CAT_PRIORITY);
   } catch (e) { /* 우선순위 없으면 빈 객체 */ }
 }
 
@@ -3869,6 +3898,7 @@ async function fetchCategories() {
  */
 async function autoRegisterCategory(part, cat1, cat2) {
   if (!part || !cat1) return;
+  if (!savedCategories) await fetchCategories();
   let changed = false;
 
   if (!PART_CATEGORIES[part]) {
@@ -3886,7 +3916,7 @@ async function autoRegisterCategory(part, cat1, cat2) {
 
   if (changed) {
     try {
-      await api("PUT", "/api/categories", PART_CATEGORIES);
+      await saveCategories();
     } catch (e) { /* 저장 실패 시 무시 (로컬은 이미 반영됨) */ }
   }
 }
@@ -5135,8 +5165,8 @@ function wireEvents() {
       const reports = await api("GET", `/api/reports?year=${year}&week=${week}`);
       if (!reports.length) { showToast("해당 주차 제출된 보고서가 없습니다.", "error"); return; }
       // 기존 취합 유지하고 없는 항목만 추가
-      const existing = (await api("GET", `/api/compilation?week=${weekKey}`)).items || [];
-      const order = (await api("GET", `/api/compilation?week=${weekKey}`)).order || {};
+      const fresh = await api("GET", `/api/compilation?week=${weekKey}`);
+      const existing = fresh.items || [];
       const merged = [...existing];
       reports.forEach(r => {
         const memberName = r.member?.name || "";
@@ -5146,7 +5176,7 @@ function wireEvents() {
           const isDup = merged.some(e => e.memberName === memberName && e.cat1 === cat1 && e.cat2 === cat2);
           if (!isDup) {
             merged.push({
-              id: genLocalId(),
+              id: reportItemId(r, cat1, cat2, merged),
               text: t.text || cat2,
               cat1, cat2,
               status: t.status || "in_progress",
@@ -5159,7 +5189,7 @@ function wireEvents() {
         });
       });
       const added = merged.length - existing.length;
-      await api("PUT", "/api/compilation", { week: weekKey, items: merged, order });
+      await api("PUT", "/api/compilation", { week: weekKey, items: merged, base: fresh });
       showToast(`✅ ${added > 0 ? added + "개 신규 항목 추가됨" : "이미 최신 상태입니다."}`);
       renderCompilation();
     } catch(e) { showToast("오류: " + e.message, "error"); }
@@ -5409,6 +5439,7 @@ async function renderCompilation() {
     return;
   }
 
+  let savedComp = clone(data);
   const items = data.items || [];
   const currentOrder = data.order || {};
   const partStatus = data.partStatus || {}; // { 파트명: { submitted, submittedAt, submittedBy } }
@@ -5420,12 +5451,13 @@ async function renderCompilation() {
 
   // ── 저장 헬퍼 ──
   const saveComp = async (updItems, updOrder, updPartStatus) => {
-    await api("PUT", "/api/compilation", {
-      week: weekKey,
+    const next = clone({
       items: updItems ?? items,
       order: updOrder ?? currentOrder,
       partStatus: updPartStatus ?? partStatus,
     });
+    await api("PUT", "/api/compilation", { week: weekKey, ...next, base: savedComp });
+    savedComp = next;
   };
 
   if (items.length === 0) {
@@ -5442,7 +5474,7 @@ async function renderCompilation() {
           const memberPart = r.member?.part || "";
           getReportTasks(r).forEach(t => {
             newItems.push({
-              id: genLocalId(),
+              id: reportItemId(r, t.cat1 || "", t.cat2 || t.category || "", newItems),
               text: t.text || t.cat2 || t.category || "",
               cat1: t.cat1 || "",
               cat2: t.cat2 || t.category || "",
@@ -5454,7 +5486,7 @@ async function renderCompilation() {
           });
         });
         if (!newItems.length) { showToast("취합할 업무 항목이 없습니다.", "error"); return; }
-        await api("PUT", "/api/compilation", { week: weekKey, items: newItems, order: {}, partStatus: {} });
+        await api("PUT", "/api/compilation", { week: weekKey, items: newItems, order: {}, partStatus: {}, base: data });
         showToast(`✅ ${newItems.length}개 항목이 취합됐습니다.`);
         renderCompilation();
       } catch(e) { showToast("오류: " + e.message, "error"); }
@@ -5539,7 +5571,7 @@ async function renderCompilation() {
         if (!confirm(`"${item.cat2 || item.text}" 항목을 삭제하시겠습니까?`)) return;
         const fresh = await api("GET", `/api/compilation?week=${weekKey}`);
         const updated = (fresh.items || []).filter(e => e.id !== item.id);
-        await api("PUT", "/api/compilation", { week: weekKey, items: updated, order: fresh.order || currentOrder, partStatus: fresh.partStatus || partStatus });
+        await api("PUT", "/api/compilation", { week: weekKey, items: updated, order: fresh.order || currentOrder, partStatus: fresh.partStatus || partStatus, base: fresh });
         renderCompilation();
       });
     }
@@ -5694,7 +5726,7 @@ async function renderCompilation() {
       };
       const fresh = await api("GET", `/api/compilation?week=${weekKey}`);
       const newItems = (fresh.items || []).map(e => e.id === item.id ? updated : e);
-      await api("PUT", "/api/compilation", { week: weekKey, items: newItems, order: fresh.order || currentOrder, partStatus: fresh.partStatus || partStatus });
+      await api("PUT", "/api/compilation", { week: weekKey, items: newItems, order: fresh.order || currentOrder, partStatus: fresh.partStatus || partStatus, base: fresh });
       close();
       showToast("✅ 항목이 수정됐습니다.");
       renderCompilation();
@@ -5860,7 +5892,7 @@ async function renderCompilation() {
       };
       const fresh = await api("GET", `/api/compilation?week=${weekKey}`);
       const merged = [...(fresh.items || []), newItem];
-      await api("PUT", "/api/compilation", { week: weekKey, items: merged, order: fresh.order || currentOrder, partStatus: fresh.partStatus || partStatus });
+      await api("PUT", "/api/compilation", { week: weekKey, items: merged, order: fresh.order || currentOrder, partStatus: fresh.partStatus || partStatus, base: fresh });
       close();
       showToast("✅ 항목이 추가됐습니다.");
       renderCompilation();
